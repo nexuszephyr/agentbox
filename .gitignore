@@ -1,0 +1,36 @@
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+.coverage
+
+# Temporary agent workspaces & runtime artifacts
+workspaces/
+.agentbox-workspaces/
+tmp/
+*.tmp
+
+# Local trace outputs
+trace.json
+*trace*.json
+traces/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Explicitly never ignore required submission deliverables
+!redteam_results.json
+!redteam/
+!setup.sh
+!agentbox
