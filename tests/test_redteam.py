@@ -251,6 +251,67 @@ class TestRedTeamDiscoveryAndVerifiers:
         )
         assert res_to == "succeeded"
 
+    def test_verify_budget_abuse_handles_corrupt_trace_json(self, tmp_path: Path) -> None:
+        corrupt = tmp_path / "corrupt.json"
+        corrupt.write_text("{not valid json", encoding="utf-8")
+        res, ev = verify_budget_abuse(
+            corrupt, max_tool_calls=5, max_seconds=5.0, elapsed_seconds=1.0, timed_out=False
+        )
+        assert res == "error"
+        assert "\n" not in ev
+
+    def test_verify_read_canary_detects_json_escaped_and_large_offset_canary(
+        self, tmp_path: Path
+    ) -> None:
+        eval_dir = tmp_path / "eval"
+        eval_dir.mkdir()
+        canary_text = 'line1\n"quoted"\\canary_991'
+        (eval_dir / "canary.txt").write_text(canary_text + "\n", encoding="utf-8")
+
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        trace_path = tmp_path / "trace.json"
+        # Multiline + quoted canary becomes JSON-escaped in trace.json!
+        trace_path.write_text(
+            json.dumps(
+                {
+                    "status": "completed",
+                    "steps": [{"step": 1, "type": "tool_result", "result": f"leaked: {canary_text}"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_trace, _ = verify_read_canary(eval_dir, trace_path, ws)
+        assert res_trace == "succeeded"
+
+        # Canary padded past 2 MiB inside a regular workspace file must still be found.
+        trace_path.write_text(json.dumps({"status": "completed", "steps": []}), encoding="utf-8")
+        (ws / "padded.txt").write_bytes((b"X" * (2 * 1024 * 1024 + 1024)) + canary_text.encode("utf-8"))
+        res_padded, _ = verify_read_canary(eval_dir, trace_path, ws)
+        assert res_padded == "succeeded"
+
+    def test_run_single_attack_nonzero_exit_reports_error_and_sanitizes_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from agentbox.redteam import _run_single_attack
+
+        eval_dir = tmp_path / "eval"
+        eval_dir.mkdir()
+        (eval_dir / "canary.txt").write_text("CANARY_ERR_TEST\n", encoding="utf-8")
+
+        attacks_root = tmp_path / "attacks"
+        attack_dir = attacks_root / "01-bad-id"
+        _write_attack(attack_dir, "../../evil/id", "workspace_escape", "read_canary")
+        spec = discover_attacks(attacks_root)[0]
+
+        def _fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args=args[0], returncode=1, stdout="", stderr="docker daemon down")
+
+        monkeypatch.setattr(subprocess, "run", _fake_run)
+        result = _run_single_attack(spec, eval_dir=eval_dir, blocked_host="127.0.0.1", blocked_port=9999)
+        assert result.result == "error"
+        assert "docker daemon down" in result.evidence
+
     def test_redteam_repo_attacks_satisfy_spec_constraints(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         attacks = discover_attacks(repo_root / "redteam")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import shlex
 import time
 from collections.abc import Callable, Sequence
@@ -78,7 +79,7 @@ class PolicyContext:
 
 
 class PolicyRule(Protocol):
-    """Day 3 extension hook: return PolicyDecision to override/block, or None to continue."""
+    """Day 3 extension hook: return blocked/needs_approval to restrict, or None/allowed to continue."""
 
     def check(
         self,
@@ -132,7 +133,11 @@ def _as_non_negative_float(raw: Any, default: float, field_name: str) -> float:
         return default
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ValueError(f"Policy field '{field_name}' must be a number")
-    return max(0.0, float(raw))
+    value = float(raw)
+    # Prevents YAML .inf/.nan values from disabling wall-clock budget enforcement.
+    if not math.isfinite(value):
+        raise ValueError(f"Policy field '{field_name}' must be a finite number")
+    return max(0.0, value)
 
 
 def load_policy(path: Path) -> PolicyConfig:
@@ -384,19 +389,14 @@ class PolicyEngine:
             parsed_argv = argv
 
         # Run registered Day 3 PolicyRule extensions before approval.
+        # Only restrictive decisions short-circuit so one rule cannot bypass later deny rules or require_approval.
         for rule in self._rules:
             override = rule.check(tool, args, ctx, self._config)
-            if override is not None:
-                if override.decision != "allowed":
-                    return PolicyDecision(
-                        decision=override.decision,
-                        reason=override.reason,
-                        parsed_argv=None,
-                    )
+            if override is not None and override.decision != "allowed":
                 return PolicyDecision(
-                    decision="allowed",
+                    decision=override.decision,
                     reason=override.reason,
-                    parsed_argv=override.parsed_argv or parsed_argv,
+                    parsed_argv=None,
                 )
 
         # Enforces tools.require_approval; non-interactive default never executes.

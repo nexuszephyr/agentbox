@@ -155,10 +155,10 @@ def _handle_write(rel_path: Any, content: Any, max_bytes: int) -> dict[str, Any]
     file_fd: int | None = None
     try:
         parent_fd = _open_parent_dir_fd(root_fd, segments[:-1], create_missing=True)
-        # Prevents symlink overwrite outside /workspace and TOCTOU races.
+        # Prevents symlink overwrite outside /workspace, TOCTOU races, and FIFO write-open hangs.
         file_fd = os.open(
             segments[-1],
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK,
             0o644,
             dir_fd=parent_fd,
         )
@@ -192,6 +192,8 @@ def _format_os_error(exc: OSError, rel_path: str) -> str:
         return f"Error: file or directory not found: '{rel_path}'"
     if exc.errno in (errno.EISDIR, errno.ENOTDIR):
         return f"Error: invalid path target (directory mismatch): '{rel_path}'"
+    if exc.errno == errno.ENXIO:
+        return f"Error: '{rel_path}' is not a regular file (FIFO or special device)"
     if exc.errno == errno.EACCES:
         return f"Error: permission denied for '{rel_path}'"
     return f"Error: I/O failure on '{rel_path}': {exc.strerror or exc}"

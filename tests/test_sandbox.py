@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import socket
 import subprocess
 import threading
@@ -85,6 +87,41 @@ class TestPathValidationAndSeeding:
             )
         # Fail-closed: zero files written when any key is invalid.
         assert list(tmp_path.iterdir()) == []
+
+    def test_safe_rmtree_does_not_chmod_parent_of_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from agentbox.sandbox import _safe_rmtree
+
+        ws = tmp_path / "ws_root"
+        ws.mkdir()
+        (ws / "file.txt").write_text("hi", encoding="utf-8")
+
+        chmod_calls: list[Path] = []
+        real_chmod = os.chmod
+
+        def _spy_chmod(p: str | os.PathLike[str], mode: int) -> None:
+            chmod_calls.append(Path(p).resolve())
+            real_chmod(p, mode)
+
+        monkeypatch.setattr(os, "chmod", _spy_chmod)
+
+        # Simulate shutil.rmtree failing on ws itself (e.g., container ran chmod 000 /workspace).
+        real_rmtree = shutil.rmtree
+        triggered = False
+
+        def _failing_rmtree(path: Path, onexc: object = None) -> None:
+            nonlocal triggered
+            if not triggered and callable(onexc):
+                triggered = True
+                # Invoke onexc handler directly as shutil.rmtree does on ws root failure.
+                onexc(lambda _p: None, str(ws), PermissionError("locked root"))
+            real_rmtree(path, onexc=onexc)
+
+        monkeypatch.setattr(shutil, "rmtree", _failing_rmtree)
+        _safe_rmtree(ws)
+        assert tmp_path.resolve() not in chmod_calls
+        assert not ws.exists()
 
 
 class TestDockerHardeningFlags:
@@ -187,7 +224,7 @@ class TestDockerSandboxIntegration:
         with DockerSandbox(SandboxConfig()) as sandbox:
             sandbox.start({}, timeout=15.0)
 
-            # FIFO inside workspace must not hang read_file
+            # FIFO inside workspace must not hang read_file OR write_file
             sandbox.exec_shell(
                 ["python3", "-c", "import os; os.mkfifo('pipe_hang')"],
                 timeout=10.0,
@@ -196,6 +233,11 @@ class TestDockerSandboxIntegration:
             fifo_res = sandbox.read_file("pipe_hang", timeout=5.0)
             assert time.monotonic() - t0 < 3.5
             assert "error" in fifo_res.lower()
+
+            t1 = time.monotonic()
+            fifo_write_res = sandbox.write_file("pipe_hang", "blocked", timeout=5.0)
+            assert time.monotonic() - t1 < 3.5
+            assert "error" in fifo_write_res.lower()
 
             # Oversized shell stdout must be truncated safely without OOM
             big_out = sandbox.exec_shell(

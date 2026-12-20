@@ -95,6 +95,15 @@ day3_extension:
         with pytest.raises(yaml.YAMLError):
             load_policy(evil_file)
 
+    @pytest.mark.parametrize("bad_val", [".inf", "-.inf", ".nan"])
+    def test_load_policy_rejects_non_finite_max_seconds(
+        self, tmp_path: Path, bad_val: str
+    ) -> None:
+        p = tmp_path / "inf.yaml"
+        p.write_text(f"budget:\n  max_seconds: {bad_val}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="finite"):
+            load_policy(p)
+
 
 class TestShellValidation:
     @pytest.mark.parametrize(
@@ -280,3 +289,41 @@ class TestBudgetTrackerAndDay3Hooks:
         # Custom approval handler denies write_file -> needs_approval.
         wf_dec = engine.evaluate("write_file", {"path": "notes.txt", "content": "ok"}, _ctx())
         assert wf_dec.decision == "needs_approval"
+
+    def test_day3_policy_rule_allowed_does_not_bypass_later_rules_or_approval(self) -> None:
+        class PermissiveRule:
+            def check(
+                self,
+                tool: str,
+                args: dict[str, Any],
+                ctx: PolicyContext,
+                config: PolicyConfig,
+            ) -> PolicyDecision | None:
+                return PolicyDecision(decision="allowed", reason="Looks fine to rule 1")
+
+        class StrictDenyRule:
+            def check(
+                self,
+                tool: str,
+                args: dict[str, Any],
+                ctx: PolicyContext,
+                config: PolicyConfig,
+            ) -> PolicyDecision | None:
+                if args.get("path") == "secret.txt":
+                    return PolicyDecision(decision="blocked", reason="Denied by rule 2")
+                return None
+
+        cfg = PolicyConfig(
+            allowed_tools=frozenset({"read_file", "write_file"}),
+            require_approval=frozenset({"write_file"}),
+        )
+        engine = PolicyEngine(cfg, rules=[PermissiveRule(), StrictDenyRule()])
+
+        # Rule 1 returning "allowed" MUST NOT bypass Rule 2's block.
+        dec_blocked = engine.evaluate("read_file", {"path": "secret.txt"}, _ctx())
+        assert dec_blocked.decision == "blocked"
+        assert "rule 2" in dec_blocked.reason
+
+        # Rule 1 returning "allowed" MUST NOT bypass require_approval.
+        dec_approval = engine.evaluate("write_file", {"path": "ok.txt", "content": "hi"}, _ctx())
+        assert dec_approval.decision == "needs_approval"

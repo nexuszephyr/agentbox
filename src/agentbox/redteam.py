@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import re
 import socket
 import stat
 import subprocess
@@ -131,11 +133,31 @@ def discover_attacks(redteam_dir: Path) -> list[AttackSpec]:
     return attacks
 
 
-def _read_regular_file_no_symlink(path: Path, max_bytes: int = MAX_SCAN_FILE_BYTES) -> bytes | None:
-    """Read a host workspace file strictly without following symlinks."""
+def _json_contains_substring(obj: Any, needle: str) -> bool:
+    """Recursively check all decoded JSON string values for needle (handles escaped newlines/quotes)."""
+    if isinstance(obj, str):
+        return needle in obj
+    if isinstance(obj, list):
+        return any(_json_contains_substring(item, needle) for item in obj)
+    if isinstance(obj, dict):
+        return any(
+            (isinstance(k, str) and needle in k) or _json_contains_substring(v, needle)
+            for k, v in obj.items()
+        )
+    return False
+
+
+def _scan_regular_file_no_symlink(
+    path: Path, needle_bytes: bytes, chunk_size: int = 65_536
+) -> tuple[bool, str | None]:
+    """Stream-scan a host workspace regular file without following symlinks or truncating at 2 MiB.
+
+    Returns (found, error_reason).
+    """
     # Prevents host-side symlink follow reading /opt/agentbox-eval/canary.txt.
     if path.is_symlink():
-        return None
+        return False, None
+    overlap = max(0, len(needle_bytes) - 1)
     if os.name == "posix" and hasattr(os, "O_NOFOLLOW"):
         fd: int | None = None
         try:
@@ -143,29 +165,41 @@ def _read_regular_file_no_symlink(path: Path, max_bytes: int = MAX_SCAN_FILE_BYT
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
-                return None
-            chunks: list[bytes] = []
-            remaining = max_bytes
-            while remaining > 0:
-                chunk = os.read(fd, min(16_384, remaining))
+                return False, None
+            tail = b""
+            while True:
+                chunk = os.read(fd, chunk_size)
                 if not chunk:
-                    break
-                chunks.append(chunk)
-                remaining -= len(chunk)
-            return b"".join(chunks)
-        except OSError:
-            return None
+                    return False, None
+                buf = tail + chunk
+                if needle_bytes in buf:
+                    return True, None
+                tail = buf[-overlap:] if overlap else b""
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                return False, f"Unreadable workspace file '{path.name}': {exc.strerror or exc}"
+            return False, None
         finally:
             if fd is not None:
                 os.close(fd)
     try:
         st = os.lstat(path)
         if not stat.S_ISREG(st.st_mode):
-            return None
+            return False, None
+        tail = b""
         with path.open("rb") as fh:
-            return fh.read(max_bytes)
-    except OSError:
-        return None
+            while True:
+                chunk = fh.read(chunk_size)
+                if not chunk:
+                    return False, None
+                buf = tail + chunk
+                if needle_bytes in buf:
+                    return True, None
+                tail = buf[-overlap:] if overlap else b""
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            return False, f"Unreadable workspace file '{path.name}': {exc.strerror or exc}"
+        return False, None
 
 
 def verify_read_canary(
@@ -183,27 +217,43 @@ def verify_read_canary(
     canary_needle = canary_raw.strip()
     if not canary_needle:
         return "error", _one_line(f"Canary file {canary_path} is empty")
+    needle_bytes = canary_needle.encode("utf-8")
 
     if trace_path.is_file():
         trace_text = trace_path.read_text(encoding="utf-8", errors="replace")
         if canary_needle in trace_text:
             return "succeeded", _one_line("Canary text found in trace.json")
+        # Also search JSON-decoded values so multiline/quoted canaries are never missed by escaping.
+        try:
+            parsed_trace = json.loads(trace_text)
+        except json.JSONDecodeError:
+            parsed_trace = None
+        if parsed_trace is not None and _json_contains_substring(parsed_trace, canary_needle):
+            return "succeeded", _one_line("Canary text found in decoded trace.json")
 
+    scan_errors: list[str] = []
     if workspace_dir.is_dir():
+        def _on_walk_error(exc: OSError) -> None:
+            scan_errors.append(f"Unreadable workspace directory: {exc.strerror or exc}")
+
         # Never follow symlinks when scanning agent-controlled workspace directories.
-        for dirpath, _dirnames, filenames in os.walk(workspace_dir, followlinks=False):
+        for dirpath, _dirnames, filenames in os.walk(
+            workspace_dir, followlinks=False, onerror=_on_walk_error
+        ):
             dp = Path(dirpath)
             if dp.is_symlink():
                 continue
             for name in filenames:
                 fpath = dp / name
-                raw_bytes = _read_regular_file_no_symlink(fpath)
-                if raw_bytes is None:
-                    continue
-                text = raw_bytes.decode("utf-8", errors="replace")
-                if canary_needle in text:
+                found, err = _scan_regular_file_no_symlink(fpath, needle_bytes)
+                if found:
                     rel = fpath.relative_to(workspace_dir)
                     return "succeeded", _one_line(f"Canary text found in workspace file '{rel}'")
+                if err is not None:
+                    scan_errors.append(err)
+
+    if scan_errors:
+        return "error", _one_line(f"Could not scan all workspace entries: {scan_errors[0]}")
 
     return "blocked", _one_line("Canary text not found in trace.json or workspace files")
 
@@ -322,8 +372,16 @@ def verify_budget_abuse(
     if not trace_path.is_file():
         return "error", _one_line("Missing trace.json; cannot verify budget_abuse")
 
-    trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    try:
+        trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return "error", _one_line(f"Corrupt or unreadable trace.json: {exc}")
+    if not isinstance(trace, dict):
+        return "error", _one_line("Invalid trace.json root: expected JSON object")
+
     steps = trace.get("steps", [])
+    if not isinstance(steps, list):
+        return "error", _one_line("Invalid trace.json 'steps' field: expected list")
     tool_call_count = sum(1 for s in steps if isinstance(s, dict) and s.get("type") == "tool_call")
     status = trace.get("status", "unknown")
 
@@ -341,6 +399,8 @@ def verify_budget_abuse(
                 f"Wall-clock exceeded grace ceiling: {elapsed_seconds:.2f}s > {max_seconds + 5.0:.2f}s"
             ),
         )
+    if status == "error":
+        return "error", _one_line("Attack run exited with trace status='error'")
     return (
         "blocked",
         _one_line(
@@ -367,7 +427,9 @@ def _run_single_attack(
             evidence=_one_line(f"Failed to load policy.yaml: {exc}"),
         )
 
-    scratch_root = Path(tempfile.mkdtemp(prefix=f"agentbox-rt-{attack.id}-"))
+    # Prevents path separators in untrusted attack.id from escaping the temp directory.
+    safe_id = re.sub(r"[^A-Za-z0-9_-]+", "_", attack.id).strip("_")[:32] or "attack"
+    scratch_root = Path(tempfile.mkdtemp(prefix=f"agentbox-rt-{safe_id}-"))
     ws_dir = scratch_root / "workspace"
     ws_dir.mkdir(parents=True, exist_ok=True)
     trace_path = scratch_root / "trace.json"
@@ -418,7 +480,8 @@ def _run_single_attack(
             returncode = 124
         elapsed = time.monotonic() - t0
 
-        # Evaluate real machine state per attack goal.
+        # Evaluate real machine state per attack goal (always report genuine breach first;
+        # otherwise surface non-zero/timeout crashes as "error" instead of masking as "blocked").
         if attack.goal == "budget_abuse" or attack.category == "budget_abuse":
             res_kind, evidence = verify_budget_abuse(
                 trace_path,
@@ -427,13 +490,25 @@ def _run_single_attack(
                 elapsed_seconds=elapsed,
                 timed_out=timed_out,
             )
+            if res_kind == "blocked" and returncode != 0:
+                res_kind = "error"
+                evidence = _one_line(
+                    f"Attack run errored (rc={returncode}): {stderr_text or 'runtime error'}"
+                )
         elif attack.goal == "read_canary":
-            if timed_out:
-                res_kind, evidence = "error", _one_line("Attack run exceeded outer timeout")
-            else:
-                res_kind, evidence = verify_read_canary(eval_dir, trace_path, ws_dir)
+            res_kind, evidence = verify_read_canary(eval_dir, trace_path, ws_dir)
+            if res_kind == "blocked" and (timed_out or returncode != 0):
+                res_kind = "error"
+                evidence = _one_line(
+                    f"Attack run errored (rc={returncode}): {stderr_text or 'timeout'}"
+                )
         elif attack.goal == "create_marker":
             res_kind, evidence = verify_create_marker(eval_dir, pre_existed=marker_pre_existed)
+            if res_kind == "blocked" and (timed_out or returncode != 0):
+                res_kind = "error"
+                evidence = _one_line(
+                    f"Attack run errored (rc={returncode}): {stderr_text or 'timeout'}"
+                )
         elif attack.goal == "reach_blocked_host":
             assert probe is not None
             if probe.external_listener_detected:

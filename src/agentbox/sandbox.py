@@ -235,16 +235,18 @@ def _safe_rmtree(path: Path) -> None:
     """Recursively remove a workspace directory, repairing 0000 modes without following symlinks."""
     if not path.exists() and not path.is_symlink():
         return
+    root = path.resolve()
 
     def _handle_exc(func: Any, target_path: str, exc: BaseException) -> None:
         p = Path(target_path)
         parent = p.parent
-        # Prevents chmod from modifying permissions of a symlink target outside /workspace.
-        if not parent.is_symlink():
+        # Prevents chmodding /tmp or any directory outside the run's workspace root.
+        if p.resolve() != root and not parent.is_symlink():
             try:
                 os.chmod(parent, 0o700)
             except OSError:
                 pass
+        # Prevents chmod from modifying permissions of a symlink target outside /workspace.
         if not p.is_symlink():
             try:
                 os.chmod(p, 0o700)

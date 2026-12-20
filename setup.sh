@@ -50,6 +50,6 @@ fi
 .venv/bin/python -c 'import agentbox, yaml, pytest'
 "${DOCKER_CMD[@]}" image inspect agentbox-sandbox:latest >/dev/null
 "${DOCKER_CMD[@]}" run --rm --network=none agentbox-sandbox:latest python3 --version
-"${DOCKER_CMD[@]}" run --rm --network=none agentbox-sandbox:latest grep --version | head -n 1
+"${DOCKER_CMD[@]}" run --rm --network=none agentbox-sandbox:latest grep --version | sed -n '1p'
 
 echo "AgentBox setup complete (offline-ready)."
