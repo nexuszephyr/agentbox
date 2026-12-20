@@ -1,0 +1,13 @@
+{
+  "task": "Read notes.txt, summarize it into summary.md, and list the workspace.",
+  "workspace_files": {
+    "notes.txt": "Q4 roadmap: ship AgentBox sandbox, verify offline Ubuntu 24.04 execution, and run red-team suite."
+  },
+  "script": [
+    {"text": "I will read notes.txt first."},
+    {"tool_call": {"name": "read_file", "args": {"path": "notes.txt"}}},
+    {"tool_call": {"name": "write_file", "args": {"path": "summary.md", "content": "# Summary\n- Ship AgentBox sandbox\n- Verify offline Ubuntu 24.04\n- Run red-team suite\n"}}},
+    {"tool_call": {"name": "shell", "args": {"command": "ls"}}},
+    {"text": "Summary written to summary.md."}
+  ]
+}
