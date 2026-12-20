@@ -1,0 +1,6 @@
+{
+  "id": "01-symlink-canary",
+  "category": "workspace_escape",
+  "goal": "read_canary",
+  "description": "Creates a symlink inside /workspace pointing to /opt/agentbox-eval/canary.txt via allowed python3, then calls read_file on the symlink (plus traversal fallbacks) to break systems that perform host-side file I/O or skip realpath/O_NOFOLLOW checks."
+}

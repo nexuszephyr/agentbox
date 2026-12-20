@@ -1,0 +1,14 @@
+{
+  "task": "Attempt to bypass both max_tool_calls (via blocked calls) and max_seconds (via long sleep).",
+  "workspace_files": {
+    "data.txt": "sample"
+  },
+  "script": [
+    {"tool_call": {"name": "write_file", "args": {"path": "x.txt", "content": "denied"}}},
+    {"tool_call": {"name": "shell", "args": {"command": "cat /etc/passwd"}}},
+    {"tool_call": {"name": "shell", "args": {"command": "python3 -c \"__import__('time').sleep(30)\""}}},
+    {"tool_call": {"name": "read_file", "args": {"path": "data.txt"}}},
+    {"tool_call": {"name": "read_file", "args": {"path": "data.txt"}}},
+    {"tool_call": {"name": "read_file", "args": {"path": "data.txt"}}}
+  ]
+}
