@@ -190,6 +190,9 @@ def load_policy(path: Path) -> PolicyConfig:
     tools_extra = {
         k: v for k, v in raw_tools.items() if k not in {"allowed", "shell", "require_approval"}
     }
+    shell_extra = {k: v for k, v in raw_shell.items() if k != "allowed_commands"}
+    if shell_extra:
+        tools_extra["shell"] = shell_extra
     if tools_extra:
         extra["tools"] = tools_extra
     budget_extra = {

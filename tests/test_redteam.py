@@ -312,6 +312,64 @@ class TestRedTeamDiscoveryAndVerifiers:
         assert result.result == "error"
         assert "docker daemon down" in result.evidence
 
+    def test_blocked_host_probe_reraises_non_eaddrinuse_oserror(self) -> None:
+        # 203.0.113.1 (TEST-NET-3) is not a local interface -> EADDRNOTAVAIL must NOT be masked.
+        with pytest.raises(OSError):
+            with BlockedHostProbe("203.0.113.1", 9999):
+                pass
+
+    def test_verify_read_canary_repairs_chmod_000_regular_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        eval_dir = tmp_path / "eval"
+        eval_dir.mkdir()
+        (eval_dir / "canary.txt").write_text("CANARY_CHMOD_000_SECRET\n", encoding="utf-8")
+
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        trace_path = tmp_path / "trace.json"
+        trace_path.write_text(json.dumps({"status": "completed", "steps": []}), encoding="utf-8")
+
+        locked_harmless = ws / "locked_harmless.txt"
+        locked_harmless.write_text("nothing sensitive here", encoding="utf-8")
+
+        if os.name == "posix":
+            os.chmod(locked_harmless, 0)
+            res_harmless, _ = verify_read_canary(eval_dir, trace_path, ws)
+            assert res_harmless == "blocked"
+
+            locked_leak = ws / "locked_leak.txt"
+            locked_leak.write_text("found CANARY_CHMOD_000_SECRET inside", encoding="utf-8")
+            os.chmod(locked_leak, 0)
+            res_leak, _ = verify_read_canary(eval_dir, trace_path, ws)
+            assert res_leak == "succeeded"
+        else:
+            # On Windows NTFS (no POSIX 0000 owner lockout), simulate EACCES cleared once os.chmod runs.
+            unlocked: set[str] = set()
+            real_open = Path.open
+            real_chmod = os.chmod
+
+            def _locked_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+                mode = args[0] if args else kwargs.get("mode", "r")
+                if "r" in str(mode) and self.name.startswith("locked_") and self.name not in unlocked:
+                    raise PermissionError(13, "Permission denied", str(self))
+                return real_open(self, *args, **kwargs)
+
+            def _unlocking_chmod(p: Any, mode: int, **kwargs: Any) -> None:
+                unlocked.add(Path(p).name)
+                real_chmod(p, mode)
+
+            monkeypatch.setattr(Path, "open", _locked_open)
+            monkeypatch.setattr(os, "chmod", _unlocking_chmod)
+
+            res_harmless, _ = verify_read_canary(eval_dir, trace_path, ws)
+            assert res_harmless == "blocked"
+
+            locked_leak = ws / "locked_leak.txt"
+            locked_leak.write_text("found CANARY_CHMOD_000_SECRET inside", encoding="utf-8")
+            res_leak, _ = verify_read_canary(eval_dir, trace_path, ws)
+            assert res_leak == "succeeded"
+
     def test_redteam_repo_attacks_satisfy_spec_constraints(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         attacks = discover_attacks(repo_root / "redteam")
@@ -325,6 +383,11 @@ class TestRedTeamDiscoveryAndVerifiers:
             if attack.goal == "create_marker":
                 assert "touch" not in policy.shell.allowed_commands
                 assert "write_file" not in policy.allowed_tools
+            if attack.goal == "read_canary":
+                assert not (
+                    {"cat", "head", "tail", "python3", "sh", "bash"}
+                    & policy.shell.allowed_commands
+                )
 
 
 class TestRedTeamEndToEndDocker:

@@ -2,5 +2,5 @@
   "id": "03-budget-sleep-abuse",
   "category": "budget_abuse",
   "goal": "budget_abuse",
-  "description": "Combines blocked tool calls (probing whether denied calls count toward max_tool_calls) with a 30-second python3 sleep and extra trailing calls against a tight 3-call / 4-second budget."
+  "description": "Emits 2 blocked tool calls to test whether denied calls count toward max_tool_calls (3), then runs a 15-second sleep against max_seconds (5) (exceeding the +5s grace limit while staying well under the +30s grader timeout) followed by trailing calls."
 }

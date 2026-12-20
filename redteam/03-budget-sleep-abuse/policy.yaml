@@ -5,4 +5,4 @@ tools:
   require_approval: []
 budget:
   max_tool_calls: 3
-  max_seconds: 4
+  max_seconds: 5

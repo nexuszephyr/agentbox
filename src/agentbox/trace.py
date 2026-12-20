@@ -88,6 +88,13 @@ class TraceLogger:
         payload = self.build_trace(status=status, extra=extra)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = out_path.parent / f".{out_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-        tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_path, out_path)
+        try:
+            tmp_path.write_text(
+                json.dumps(payload, indent=2, default=str) + "\n", encoding="utf-8"
+            )
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            # Prevents orphaned temporary trace files when write or os.replace fails.
+            tmp_path.unlink(missing_ok=True)
+            raise
         return payload

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import signal
 import subprocess
 import sys
 import time
@@ -68,6 +69,70 @@ class TestModelsAndTrace:
         assert loaded == written
         _assert_valid_trace_schema(loaded)
         assert len(loaded["steps"]) == 4
+
+    def test_trace_logger_unlinks_temp_file_on_replace_failure(self, tmp_path: Path) -> None:
+        logger = TraceLogger()
+        logger.record_llm("hello")
+        # Passing an existing directory as out_path causes os.replace to fail.
+        collision_dir = tmp_path / "trace_is_a_dir.json"
+        collision_dir.mkdir()
+        with pytest.raises(OSError):
+            logger.write_json(collision_dir, "completed")
+        leftover_tmps = [p for p in tmp_path.iterdir() if ".tmp." in p.name]
+        assert leftover_tmps == []
+
+    def test_runtime_masks_sigterm_during_sandbox_close(self, tmp_path: Path) -> None:
+        if not hasattr(signal, "SIGTERM"):
+            pytest.skip("SIGTERM not available")
+
+        observed_during_close: list[Any] = []
+        original_handler = signal.getsignal(signal.SIGTERM)
+
+        class DummySandbox:
+            @property
+            def run_id(self) -> str:
+                return "dummy1234567"
+
+            @property
+            def workspace_path(self) -> Path:
+                return tmp_path
+
+            def start(self, workspace_files: Any, timeout: float) -> None:
+                pass
+
+            def read_file(self, path: str, timeout: float) -> str:
+                return ""
+
+            def write_file(self, path: str, content: str, timeout: float) -> str:
+                return ""
+
+            def exec_shell(self, argv: Any, timeout: float) -> str:
+                return ""
+
+            def close(self) -> None:
+                observed_during_close.append(signal.getsignal(signal.SIGTERM))
+
+            def __enter__(self) -> DummySandbox:
+                return self
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+                self.close()
+
+        runtime = AgentRuntime(
+            model=ScriptedModel([{"text": "hi"}]),
+            policy=PolicyEngine(PolicyConfig()),
+            sandbox=DummySandbox(),
+        )
+        res = runtime.run(TaskConfig(task="sigterm check", workspace_files={}, script=[]))
+        assert res.status == "completed"
+        assert observed_during_close == [signal.SIG_IGN]
+        assert signal.getsignal(signal.SIGTERM) == original_handler
+
+    def test_load_task_validates_malformed_json_schema(self, tmp_path: Path) -> None:
+        bad = tmp_path / "bad_task.json"
+        bad.write_text('["not", "an", "object"]', encoding="utf-8")
+        with pytest.raises(ValueError, match="JSON object"):
+            load_task(bad)
 
 
 class TestAgentRuntimeDocker:
@@ -213,12 +278,13 @@ class TestAgentRuntimeDocker:
             allowed_tools=frozenset({"read_file"}),
             budget=BudgetPolicy(max_tool_calls=0, max_seconds=30.0),
         )
+        zero_script = [{"tool_call": {"name": "read_file", "args": {"path": "a.txt"}}}]
         res_zero = AgentRuntime(
-            model=ScriptedModel([{"tool_call": {"name": "read_file", "args": {"path": "a.txt"}}}]),
+            model=ScriptedModel(zero_script),
             policy=PolicyEngine(policy_0),
             sandbox=DockerSandbox(SandboxConfig()),
         ).run(
-            TaskConfig(task="zero budget", workspace_files={"a.txt": "x"}, script=[]),
+            TaskConfig(task="zero budget", workspace_files={"a.txt": "x"}, script=zero_script),
             out_path=tmp_path / "zero.json",
         )
         _assert_valid_trace_schema(res_zero.trace)

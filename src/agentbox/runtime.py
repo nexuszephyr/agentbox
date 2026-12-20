@@ -171,10 +171,15 @@ class AgentRuntime:
             extra_meta["error"] = str(exc)
             status = "error"
         finally:
-            # Unconditionally destroy container and clean temporary workspace.
-            self._sandbox.close()
-            if installed_sigterm and prev_sigterm is not None:
-                signal.signal(signal.SIGTERM, prev_sigterm)
+            if installed_sigterm:
+                # Prevents a repeat SIGTERM from interrupting docker rm -f or workspace cleanup.
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            try:
+                # Unconditionally destroy container and clean temporary workspace.
+                self._sandbox.close()
+            finally:
+                if installed_sigterm and prev_sigterm is not None:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
 
         elapsed = budget.elapsed_seconds()
         if out_path is not None:
@@ -282,6 +287,8 @@ class AgentRuntime:
                         tool_args=logged_args,
                     )
                 )
+            else:
+                raise ValueError(f"Unsupported ModelTurn type: {type(turn).__name__}")
 
 
 def run_agents_concurrently(

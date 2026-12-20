@@ -17,7 +17,8 @@ import sys
 from typing import Any
 
 WORKSPACE_ROOT = "/workspace"
-MAX_REQUEST_BYTES = 4 * 1024 * 1024
+# 8 MiB ceiling accommodates RFC 8259 \u00XX JSON escaping on any <= 1 MiB UTF-8 write.
+MAX_REQUEST_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_READ_BYTES = 65_536
 DEFAULT_MAX_WRITE_BYTES = 1_048_576
 

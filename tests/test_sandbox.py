@@ -123,6 +123,99 @@ class TestPathValidationAndSeeding:
         assert tmp_path.resolve() not in chmod_calls
         assert not ws.exists()
 
+    def test_safe_rmtree_handles_locked_subdir_with_symlink_to_workspace_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from agentbox.sandbox import _safe_rmtree
+
+        ws = tmp_path / "ws_loop"
+        ws.mkdir()
+        locked = ws / "locked"
+        locked.mkdir()
+        loop_link = locked / "back_to_root"
+        try:
+            os.symlink(ws, loop_link, target_is_directory=True)
+        except OSError:
+            loop_link.write_text("simulated symlink to root", encoding="utf-8")
+            orig_is_symlink = Path.is_symlink
+            orig_resolve = Path.resolve
+
+            def _fake_is_symlink(self: Path) -> bool:
+                if self.name == "back_to_root":
+                    return True
+                return orig_is_symlink(self)
+
+            def _fake_resolve(self: Path, strict: bool = False) -> Path:
+                if self.name == "back_to_root":
+                    return orig_resolve(ws, strict=strict)
+                return orig_resolve(self, strict=strict)
+
+            monkeypatch.setattr(Path, "is_symlink", _fake_is_symlink)
+            monkeypatch.setattr(Path, "resolve", _fake_resolve)
+
+        # Verify onexc repairs parent `locked` even when leaf `p` is a symlink resolving to `ws` root!
+        chmod_targets: list[Path] = []
+        real_chmod = os.chmod
+
+        def _record_chmod(p: str | os.PathLike[str], mode: int) -> None:
+            chmod_targets.append(Path(p))
+            real_chmod(p, mode)
+
+        orig_rmtree = shutil.rmtree
+        fired = False
+
+        def _wrapped_rmtree(path: Path, onexc: object = None) -> None:
+            nonlocal fired
+            if not fired and callable(onexc):
+                fired = True
+                onexc(lambda _p: None, str(loop_link), PermissionError("locked parent"))
+            orig_rmtree(path, onexc=onexc)
+
+        monkeypatch.setattr(os, "chmod", _record_chmod)
+        monkeypatch.setattr(shutil, "rmtree", _wrapped_rmtree)
+        _safe_rmtree(ws)
+        assert locked in chmod_targets
+        assert not ws.exists()
+
+    def test_docker_sandbox_rejects_symlink_workspace_dir_before_resolve(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real_target = tmp_path / "real_target"
+        real_target.mkdir()
+        sym_ws = tmp_path / "sym_ws"
+        created_symlink = False
+        try:
+            os.symlink(real_target, sym_ws, target_is_directory=True)
+            created_symlink = True
+        except OSError:
+            orig_is_symlink = Path.is_symlink
+
+            def _fake_is_symlink(self: Path) -> bool:
+                if self.name == "sym_ws":
+                    return True
+                return orig_is_symlink(self)
+
+            monkeypatch.setattr(Path, "is_symlink", _fake_is_symlink)
+
+        with pytest.raises(UnsafePathError, match="symlink"):
+            DockerSandbox(SandboxConfig(workspace_dir=sym_ws, keep_workspace=True))
+
+        if created_symlink and sym_ws.is_symlink():
+            sym_ws.unlink()
+
+    def test_seed_workspace_files_rejects_file_directory_prefix_collision(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(UnsafePathError):
+            seed_workspace_files(
+                tmp_path,
+                {
+                    "collide": "i am a file",
+                    "collide/nested.txt": "i need collide to be a directory",
+                },
+            )
+        assert list(tmp_path.iterdir()) == []
+
 
 class TestDockerHardeningFlags:
     def test_docker_run_command_includes_all_hardening_flags(
@@ -252,6 +345,45 @@ class TestDockerSandboxIntegration:
             big_read = sandbox.read_file("big.txt", timeout=10.0)
             assert "[TRUNCATED" in big_read
             assert len(big_read.encode("utf-8")) < 70_000
+
+            # Control-char payload < 1 MiB must not fail due to JSON \uXXXX expansion,
+            # and helper invocation must pass python3 -I isolated mode.
+            ctrl_payload = "\x01" * 800_000
+            ctrl_res = sandbox.write_file("ctrl.txt", ctrl_payload, timeout=15.0)
+            assert "Wrote 800000 bytes" in ctrl_res
+
+            # 20 MB stdout flood must return promptly with truncation without hanging
+            t_flood = time.monotonic()
+            flood_out = sandbox.exec_shell(
+                ["python3", "-c", "print('F' * 20000000)"],
+                timeout=10.0,
+            )
+            assert time.monotonic() - t_flood < 8.0
+            assert "[TRUNCATED" in flood_out
+
+    def test_exec_io_passes_python_isolated_flag(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sandbox = DockerSandbox(SandboxConfig())
+        sandbox._container_created = True
+        captured_cmds: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            captured_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout=b'{"ok": true, "result": "ok"}', stderr=b""
+            )
+
+        monkeypatch.setattr(subprocess, "run", _fake_run)
+        try:
+            assert sandbox.read_file("notes.txt", timeout=5.0) == "ok"
+            assert captured_cmds
+            io_cmd = captured_cmds[0]
+            py_idx = io_cmd.index("python3")
+            assert io_cmd[py_idx + 1] == "-I"
+        finally:
+            sandbox._container_created = False
+            sandbox.close()
 
     def test_container_network_isolation(self) -> None:
         hits: list[tuple[str, int]] = []

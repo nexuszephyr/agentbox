@@ -200,6 +200,8 @@ def seed_workspace_files(
 
     ws_root = workspace_dir.resolve()
     validated_items: list[tuple[list[str], bytes]] = []
+    seen_files: set[tuple[str, ...]] = set()
+    seen_dirs: set[tuple[str, ...]] = set()
 
     # Fail-closed pass: validate every entry before writing a single byte to disk.
     for raw_key, content in workspace_files.items():
@@ -220,7 +222,22 @@ def seed_workspace_files(
         candidate = (ws_root / PurePosixPath(raw_key)).resolve()
         if candidate == ws_root or not candidate.is_relative_to(ws_root):
             raise UnsafePathError(f"Resolved path for {raw_key!r} escapes workspace root")
-        validated_items.append((_normalized_segments(raw_key), encoded))
+
+        seg_tuple = tuple(_normalized_segments(raw_key))
+        # Prevents colliding file/directory prefixes (e.g. 'a' and 'a/b') from failing mid-seed.
+        if seg_tuple in seen_files or seg_tuple in seen_dirs:
+            raise UnsafePathError(
+                f"Conflicting duplicate or directory-colliding workspace_files path: {raw_key!r}"
+            )
+        for prefix_len in range(1, len(seg_tuple)):
+            prefix = seg_tuple[:prefix_len]
+            if prefix in seen_files:
+                raise UnsafePathError(
+                    f"Conflicting file/directory prefix in workspace_files: {raw_key!r}"
+                )
+            seen_dirs.add(prefix)
+        seen_files.add(seg_tuple)
+        validated_items.append((list(seg_tuple), encoded))
 
     # Write pass: only runs if every single key passed validation.
     use_posix = hasattr(os, "O_NOFOLLOW") and os.name == "posix"
@@ -240,14 +257,19 @@ def _safe_rmtree(path: Path) -> None:
     def _handle_exc(func: Any, target_path: str, exc: BaseException) -> None:
         p = Path(target_path)
         parent = p.parent
-        # Prevents chmodding /tmp or any directory outside the run's workspace root.
-        if p.resolve() != root and not parent.is_symlink():
-            try:
-                os.chmod(parent, 0o700)
-            except OSError:
-                pass
+        is_symlink_leaf = p.is_symlink()
+        # Prevents chmodding /tmp or any directory outside workspace root (even if leaf is a symlink to root).
+        if not parent.is_symlink():
+            parent_resolved = parent.resolve()
+            if parent_resolved.is_relative_to(root) and (
+                is_symlink_leaf or p.resolve() != root
+            ):
+                try:
+                    os.chmod(parent, 0o700)
+                except OSError:
+                    pass
         # Prevents chmod from modifying permissions of a symlink target outside /workspace.
-        if not p.is_symlink():
+        if not is_symlink_leaf:
             try:
                 os.chmod(p, 0o700)
             except OSError:
@@ -285,7 +307,14 @@ class DockerSandbox:
 
         if self._config.workspace_dir is not None:
             ws = self._config.workspace_dir
+            # Prevents a symlinked workspace_dir from bind-mounting arbitrary host directories.
+            if ws.is_symlink() or any(anc.is_symlink() for anc in ws.parents):
+                raise UnsafePathError(
+                    f"Workspace directory must not be or traverse a symlink: {ws}"
+                )
             ws.mkdir(parents=True, exist_ok=True)
+            if ws.is_symlink():
+                raise UnsafePathError(f"Workspace directory resolved to a symlink: {ws}")
             self._workspace_path = ws.resolve()
             self._owns_workspace = False
         else:
@@ -414,7 +443,8 @@ class DockerSandbox:
         """Execute container-side /usr/local/lib/agentbox_io.py over JSON stdin/stdout."""
         if not self._container_created or self._closed:
             raise SandboxError("Sandbox container is not running")
-        encoded = json.dumps(payload).encode("utf-8")
+        encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        # Invokes python3 -I (isolated mode) to prevent PYTHONPATH or user-site hijacking.
         cmd = [
             "docker",
             "exec",
@@ -423,6 +453,7 @@ class DockerSandbox:
             "/workspace",
             self._container_name,
             "python3",
+            "-I",
             CONTAINER_IO_HELPER,
         ]
         try:

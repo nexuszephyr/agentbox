@@ -104,6 +104,23 @@ day3_extension:
         with pytest.raises(ValueError, match="finite"):
             load_policy(p)
 
+    def test_load_policy_preserves_unknown_nested_shell_keys(self, tmp_path: Path) -> None:
+        p = tmp_path / "shell_extra.yaml"
+        p.write_text(
+            """
+tools:
+  allowed: [shell]
+  shell:
+    allowed_commands: [ls]
+    denied_args: ["-rf"]
+    max_arg_len: 128
+""",
+            encoding="utf-8",
+        )
+        cfg = load_policy(p)
+        assert cfg.shell.allowed_commands == frozenset({"ls"})
+        assert cfg.extra["tools"]["shell"] == {"denied_args": ["-rf"], "max_arg_len": 128}
+
 
 class TestShellValidation:
     @pytest.mark.parametrize(
