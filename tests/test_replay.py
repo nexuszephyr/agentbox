@@ -181,3 +181,100 @@ class TestPolicyReplayUnit:
         summary = format_replay_summary(report)
         assert "Policy Replay Summary" in summary
         assert "allowed -> blocked" in summary
+
+
+class TestPolicyReplayCLI:
+    def test_cli_replay_offline_writes_report_and_prints_summary(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from agentbox.cli import main as cli_main
+
+        trace_path = tmp_path / "trace.json"
+        trace_path.write_text(json.dumps(_sample_trace()), encoding="utf-8")
+        policy_path = tmp_path / "tight.yaml"
+        policy_path.write_text(
+            "tools:\n  allowed: [read_file, write_file]\n  require_approval: [write_file]\nbudget:\n  max_tool_calls: 10\n  max_seconds: 60\n",
+            encoding="utf-8",
+        )
+        out_path = tmp_path / "replay.json"
+        rc = cli_main(
+            ["replay", "--trace", str(trace_path), "--policy", str(policy_path), "--out", str(out_path)]
+        )
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert "Policy Replay Summary" in captured.out
+        data = json.loads(out_path.read_text(encoding="utf-8"))
+        assert data["newly_requires_approval_count"] == 1
+        assert data["newly_blocked_count"] == 1
+
+    def test_cli_replay_returns_nonzero_on_missing_trace(self, tmp_path: Path) -> None:
+        from agentbox.cli import main as cli_main
+
+        repo_root = Path(__file__).resolve().parent.parent
+        rc = cli_main(
+            [
+                "replay",
+                "--trace",
+                str(tmp_path / "does_not_exist.json"),
+                "--policy",
+                str(repo_root / "examples" / "sample_policy.yaml"),
+            ]
+        )
+        assert rc == 1
+
+
+class TestPolicyReplayCLIDocker:
+    def test_cli_replay_on_real_sample_run_trace(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from agentbox.cli import main as cli_main
+
+        repo_root = Path(__file__).resolve().parent.parent
+        trace_path = tmp_path / "sample_trace.json"
+        rc_run = cli_main(
+            [
+                "run",
+                "--task",
+                str(repo_root / "examples" / "sample_task.json"),
+                "--policy",
+                str(repo_root / "examples" / "sample_policy.yaml"),
+                "--out",
+                str(trace_path),
+            ]
+        )
+        assert rc_run == 0
+
+        tight_policy = tmp_path / "tight_policy.yaml"
+        tight_policy.write_text(
+            """
+tools:
+  allowed: [read_file, write_file]
+  require_approval: [write_file]
+budget:
+  max_tool_calls: 10
+  max_seconds: 60
+""",
+            encoding="utf-8",
+        )
+        replay_out = tmp_path / "replay_report.json"
+        rc_rep = cli_main(
+            [
+                "replay",
+                "--trace",
+                str(trace_path),
+                "--policy",
+                str(tight_policy),
+                "--out",
+                str(replay_out),
+            ]
+        )
+        assert rc_rep == 0
+        captured = capsys.readouterr()
+        assert "Policy Replay Summary" in captured.out
+
+        data = json.loads(replay_out.read_text(encoding="utf-8"))
+        assert data["total_tool_calls"] == 3
+        assert data["newly_requires_approval_count"] == 1
+        assert data["newly_blocked_count"] == 1
+        assert data["unchanged_count"] == 1
+

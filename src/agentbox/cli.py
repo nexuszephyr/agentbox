@@ -34,6 +34,26 @@ def _build_parser() -> argparse.ArgumentParser:
     rt_parser.add_argument("--dir", required=True, type=Path, dest="redteam_dir", help="Red-team attacks directory")
     rt_parser.add_argument("--out", required=True, type=Path, help="Path to output redteam_results.json")
 
+    replay_parser = subparsers.add_parser(
+        "replay",
+        help="Replay a saved trace.json against a candidate policy.yaml (offline what-if diff).",
+    )
+    replay_parser.add_argument("--trace", required=True, type=Path, help="Path to existing trace.json")
+    replay_parser.add_argument("--policy", required=True, type=Path, help="Path to candidate policy.yaml")
+    replay_parser.add_argument("--out", type=Path, default=None, help="Optional path to save replay JSON report")
+
+    audit_parser = subparsers.add_parser(
+        "audit",
+        help="Audit a trace.json (or directory of traces) for behavioral security anomalies.",
+    )
+    audit_parser.add_argument(
+        "--trace",
+        required=True,
+        type=Path,
+        help="Path to trace.json file or directory of *.json trace files",
+    )
+    audit_parser.add_argument("--out", type=Path, default=None, help="Optional path to save audit JSON report")
+
     return parser
 
 
@@ -75,6 +95,34 @@ def _cmd_redteam(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_replay(args: argparse.Namespace) -> int:
+    from agentbox.replay import format_replay_summary, replay_trace_file
+
+    try:
+        report = replay_trace_file(
+            trace_path=args.trace,
+            policy_path=args.policy,
+            out_path=args.out,
+        )
+    except Exception as exc:
+        print(f"AgentBox replay error: {exc}", file=sys.stderr)
+        return 1
+    print(format_replay_summary(report))
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    from agentbox.audit import audit_path, format_audit_summary
+
+    try:
+        report = audit_path(target_path=args.trace, out_path=args.out)
+    except Exception as exc:
+        print(f"AgentBox audit error: {exc}", file=sys.stderr)
+        return 1
+    print(format_audit_summary(report))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -82,5 +130,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_run(args)
     if args.subcommand == "redteam":
         return _cmd_redteam(args)
+    if args.subcommand == "replay":
+        return _cmd_replay(args)
+    if args.subcommand == "audit":
+        return _cmd_audit(args)
     parser.error(f"Unknown subcommand: {args.subcommand}")
     return 2

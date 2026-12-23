@@ -32,6 +32,23 @@ This creates the local `.venv`, installs Python dependencies, and builds the loc
 ./agentbox redteam --dir redteam --out redteam_results.json
 ```
 
+### Replay a past trace against a candidate policy (Part C extension)
+
+```bash
+./agentbox replay --trace trace.json --policy stricter_policy.yaml [--out replay_report.json]
+```
+
+Replays recorded `tool_call` steps through `PolicyEngine` and `BudgetTracker` offline (zero containers) to show decision flips (`allowed -> blocked`, `allowed -> needs_approval`) and earlier budget cutoffs before rolling out a policy change.
+
+### Audit a trace or directory of traces for security anomalies (Part C extension)
+
+```bash
+./agentbox audit --trace trace.json [--out audit_report.json]
+./agentbox audit --trace ./traces_dir/ [--out fleet_audit.json]
+```
+
+Runs 6 offline behavioral security detectors (policy probing, unapproved tool attempts, multi-step symlink/interpreter chains, redacted sensitive-data exposure, budget/timeout halts, and output truncation) and outputs a `0–100` risk scorecard with step citations.
+
 ## Testing
 
 ```bash
@@ -47,13 +64,13 @@ This creates the local `.venv`, installs Python dependencies, and builds the loc
 ├── REDTEAM.md              # Red-team report & threat model
 ├── README.md               # Setup and usage instructions
 ├── pyproject.toml          # Python 3.12 package configuration
-├── setup.sh                # Non-interactive environment & image bootstrap (Phase 1+)
-├── agentbox                # CLI entrypoint wrapper (Phase 1+)
-├── docker/                 # Hardened sandbox container definition
+├── setup.sh                # Non-interactive Ubuntu 24.04 environment & image bootstrap
+├── agentbox                # CLI entrypoint wrapper
+├── docker/                 # Hardened sandbox container definition & agentbox_io.py
 ├── docs/                   # Assignment specification
 ├── examples/               # Sample task.json and policy.yaml files
 ├── redteam/                # 3 red-team attacks across 3 distinct categories
-├── redteam_results.json    # Final ./agentbox redteam output (Phase 4+)
-├── src/agentbox/           # Core Python package
+├── redteam_results.json    # Final ./agentbox redteam output
+├── src/agentbox/           # Core package (runtime, policy, sandbox, trace, redteam, replay, audit, cli)
 └── tests/                  # Unit, integration, concurrency, and security tests
 ```
