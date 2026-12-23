@@ -177,6 +177,46 @@ class TestPathValidationAndSeeding:
         assert locked in chmod_targets
         assert not ws.exists()
 
+    def test_safe_rmtree_handles_linux_os_open_onexc_and_nested_locked_dirs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from agentbox.sandbox import _safe_rmtree
+
+        ws = tmp_path / "ws_os_open"
+        locked = ws / "locked"
+        inner = locked / "inner"
+        inner.mkdir(parents=True)
+        (inner / "file.txt").write_text("nested", encoding="utf-8")
+
+        real_rmtree = shutil.rmtree
+        calls = 0
+
+        def _simulate_linux_safe_fd_rmtree(path: Path, onexc: object = None) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1 and callable(onexc):
+                # Linux shutil._rmtree_safe_fd passes multi-arg os.open to onexc on 0000 dirs.
+                onexc(os.open, str(locked), PermissionError(13, "Permission denied", str(locked)))
+                return
+            real_rmtree(path, onexc=onexc)
+
+        monkeypatch.setattr(shutil, "rmtree", _simulate_linux_safe_fd_rmtree)
+        _safe_rmtree(ws)
+        assert calls == 2
+        assert not ws.exists()
+
+        # Also exercise real POSIX 0000 nested directories when supported by the OS.
+        if os.name == "posix":
+            ws2 = tmp_path / "ws_posix_nested_locked"
+            d1 = ws2 / "locked"
+            d2 = d1 / "inner"
+            d2.mkdir(parents=True)
+            (d2 / "secret.txt").write_text("data", encoding="utf-8")
+            os.chmod(d2, 0)
+            os.chmod(d1, 0)
+            _safe_rmtree(ws2)
+            assert not ws2.exists()
+
     def test_docker_sandbox_rejects_symlink_workspace_dir_before_resolve(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

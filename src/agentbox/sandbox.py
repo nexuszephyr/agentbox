@@ -253,30 +253,53 @@ def _safe_rmtree(path: Path) -> None:
     if not path.exists() and not path.is_symlink():
         return
     root = path.resolve()
+    last_exc: BaseException | None = None
 
-    def _handle_exc(func: Any, target_path: str, exc: BaseException) -> None:
-        p = Path(target_path)
-        parent = p.parent
-        is_symlink_leaf = p.is_symlink()
-        # Prevents chmodding /tmp or any directory outside workspace root (even if leaf is a symlink to root).
-        if not parent.is_symlink():
-            parent_resolved = parent.resolve()
-            if parent_resolved.is_relative_to(root) and (
-                is_symlink_leaf or p.resolve() != root
-            ):
-                try:
-                    os.chmod(parent, 0o700)
-                except OSError:
-                    pass
-        # Prevents chmod from modifying permissions of a symlink target outside /workspace.
-        if not is_symlink_leaf:
+    # Bounded passes unlock nested 0000 directories without calling multi-arg onexc functions (e.g., Linux os.open).
+    for _ in range(32):
+        repaired = False
+        last_exc = None
+
+        def _handle_exc(func: Any, target_path: str, exc: BaseException) -> None:
+            nonlocal repaired, last_exc
+            last_exc = exc
+            if not isinstance(exc, PermissionError):
+                return
+            p = Path(target_path)
+            parent = p.parent
             try:
-                os.chmod(p, 0o700)
+                is_symlink_leaf = p.is_symlink()
+            except OSError:
+                is_symlink_leaf = True
+            # Prevents chmodding /tmp or any directory outside workspace root (even if leaf is a symlink to root).
+            try:
+                if not parent.is_symlink():
+                    parent_resolved = parent.resolve()
+                    if parent_resolved.is_relative_to(root) and (
+                        is_symlink_leaf or p.resolve() != root
+                    ):
+                        os.chmod(parent, 0o700)
+                        repaired = True
             except OSError:
                 pass
-        func(target_path)
+            # Prevents chmod from modifying permissions of a symlink target outside /workspace.
+            if not is_symlink_leaf:
+                try:
+                    os.chmod(p, 0o700)
+                    repaired = True
+                except OSError:
+                    pass
 
-    shutil.rmtree(path, onexc=_handle_exc)
+        shutil.rmtree(path, onexc=_handle_exc)
+        if not path.exists() and not path.is_symlink():
+            return
+        if not repaired:
+            break
+
+    if path.exists() or path.is_symlink():
+        if last_exc is not None:
+            raise last_exc
+        shutil.rmtree(path)
 
 
 def _chown_workspace_non_symlink(ws_root: Path, uid: int, gid: int) -> None:
